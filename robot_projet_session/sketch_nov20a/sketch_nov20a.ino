@@ -1,5 +1,4 @@
 // N.A: 2249427
-// Labo 4 : suivi de ligne (5 capteurs IR) - version isolée, sans le labo 3
 
 #include <MeAuriga.h>
 #include <Wire.h>
@@ -7,12 +6,14 @@
 #include <Adafruit_seesaw.h>
 #include <ArduinoJson.h>
 
-// -- pivot (gyro)
+const bool TELEMETRIE_ACTIVE = true;
 
-const short SPEED_PIVOT = 50;
-const short SPEED_PIVOT_FINAL = 37;
-const double PIVOT_TOLERANCE = 2.0;          // degrés
-const unsigned long PIVOT_SETTLE_MS = 300;   // pause après un pivot pour stabiliser le gyro
+const short SPEED_PIVOT = 50;                
+const int MIN_PWM = 35;                      
+const float ANGLE_TOLERANCE_DEG = 1.0;       
+const unsigned long PIVOT_SETTLE_MS = 300;   
+
+double zAngle = 0.0;
 
 // -- leds
 
@@ -21,10 +22,13 @@ const int LEDPIN = 44;
 
 // -- objets
 
-MeEncoderOnBoard encoder_1(SLOT1);   // moteur droit
-MeEncoderOnBoard encoder_2(SLOT2);   // moteur gauche
+MeEncoderOnBoard encoder_1(SLOT1);   
+MeEncoderOnBoard encoder_2(SLOT2);   
 MeRGBLed led(0, LEDNUM);
 MeGyro gyro(0, 0x69);
+MeUltrasonicSensor ultraSensor(PORT_10);
+
+int ultrasonicDistance = 400;
 
 // -- capteurs de ligne
 
@@ -35,13 +39,13 @@ const int ANGLE_CALIBRATION = 360;   // rotation cumulée pendant la calibration
 float integral = 0;
 float lastError = 0;
 
-double capCentre = 0;           // dernier cap du robot quand il était bien centré sur la ligne
-double angleDemiTour = 180.0;   // angle à parcourir pour le demi-tour (calculé quand la ligne disparaît)
-bool spinStarted = false;       // état interne de spin(), global pour pouvoir l'annuler avec "stop"
+double capCentre = 0;           
+double angleDemiTour = 180.0;   
+double angleDroit = 90.0;
+bool spinStarted = false;       
 bool isCalibrated = false;
 
 Adafruit_seesaw ss;
-int sensorValues[NB_IR];
 
 int moveSpeed = 75;
 
@@ -50,16 +54,39 @@ struct Capteur{
   int valeurMax = 0;
   int valeurLue;
   int valeurNormalisee;
+  bool onLine = false;
 };
 
 Capteur capteurs[NB_IR];
 
+int pwmGauche = 0;
+int pwmDroit = 0;
+
+// -- chronomètre de mission
+
+unsigned long chronoDebut = 0;
+unsigned long chronoFin = 0;
+bool chronoActif = false;
+
 // -- machine à états
 
-enum State2 {BOOT, ATTENTE, CALIB, SUIVRE_LIGNE, CMD_INVALIDE, NON_CALIB, DEMI_TOUR};
-State2 currentState2 = BOOT;
-
-enum State {ATTENTE, CALIBRATION, DEMARRAGE, RECHERCHER_LIGNE, SUIVRE_LIGNE, VIRAGE, APPROCHE_COLIS, DEMI_TOUR, ATTENTIF, VERIFICATION, STATIONNEMENT, MANUEL, TERMINE, CMD_INVALIDE, NON_CALIB};
+enum State {
+  ATTENTE,          
+  CALIBRATION,      
+  DEMARRAGE,        
+  RECHERCHE_LIGNE,  
+  SUIVRE_LIGNE,     
+  VIRAGE,           
+  APPROCHE_COLIS,   
+  DEMI_TOUR,        
+  ATTENTIF,         
+  VERIFICATION,     
+  STATIONNEMENT,    
+  MANUEL,           
+  TERMINE,          
+  CMD_INVALIDE,     
+  NON_CALIB         
+};
 State currentState = ATTENTE;
 
 // -- commandes série
@@ -67,8 +94,14 @@ State currentState = ATTENTE;
 String serialMessage = "";
 bool messageRecu = false;
 
+// -- télémétrie
+
+int cpEnAttente = -1;          // checkpoint à annoncer (-1 = aucun)
+int dernierEtatEnvoye = -1;    // -1 : force l'envoi du premier état
+
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(20);   // évite de bloquer la boucle si un message n'a pas de \n
 
   encoderConfig();
   led.setpin(LEDPIN);
@@ -85,10 +118,15 @@ void loop() {
 
   unsigned long currentTime = millis();
 
+  // readDistanceTask(currentTime); 
   encodersTask();
-  gyro.update();
-  gestStateLineDetector(currentTime);
+  gyroTask(currentTime);         
+  commandeTask();
+  gestState(currentTime);
+  telemetrieTask(currentTime);   // J'annonce un changement d'état directement après gestState
 }
+
+// ------------------------------------------- commandes -------------------------------------
 
 void serialEvent() {
   if (!Serial.available()) return;
@@ -98,69 +136,144 @@ void serialEvent() {
   messageRecu = true;
 }
 
-void waitCommandTask() {
-  static bool firstTime = true;
-
-  if (firstTime) {
-    firstTime = false;
-    stopEncoders();
-    Serial.println("En attente d'une commande..");
-  }
-
+void commandeTask() {
   if (!messageRecu) return;
   messageRecu = false;
+  traiterCommande(serialMessage);
+}
 
-  if (serialMessage == "stop") {
-    Serial.print("cmd recu:");
-    Serial.println(serialMessage);
+int extraireValeurs(const String& cmd, int valeurs[], int maxValeurs) {
+  int n = 0;
+  int debut = cmd.indexOf(',');
 
-    firstTime = true;
-    currentState2 = ATTENTE;
+  while (debut >= 0 && n < maxValeurs) {
+    int fin = cmd.indexOf(',', debut + 1);
+    String morceau = (fin < 0) ? cmd.substring(debut + 1) : cmd.substring(debut + 1, fin);
+    valeurs[n++] = morceau.toInt();
+    debut = fin;
+  }
+  return n;
+}
 
-  } else if (serialMessage == "cal" || serialMessage == "C") {
+bool robotAuRepos() {
+  return currentState == ATTENTE || currentState == TERMINE;
+}
 
-    Serial.print("cmd recu:");
-    Serial.println(serialMessage);
+void repondre(const String& cmd) {
+  Serial.print("j'ai exécuté ");
+  Serial.println(cmd);
+}
 
-    firstTime = true;
-    currentState2 = CALIB;
+void refuser(const String& cmd) {
+  Serial.print("commande refusée : ");
+  Serial.println(cmd);
+}
 
-  } else if (serialMessage == "ligne") {
+void traiterCommande(String cmd) {
+  int virgule = cmd.indexOf(',');
+  String nom = (virgule < 0) ? cmd : cmd.substring(0, virgule);
 
-    Serial.print("cmd recu:");
-    Serial.println(serialMessage);
+  int valeurs[4];
+  int n = extraireValeurs(cmd, valeurs, 4);
 
-    gyro.update();
-    capCentre = gyro.getAngleZ();   // le robot est posé dans l'axe de la ligne
-    resetPID();
+  if      (nom.equalsIgnoreCase("W")) cmdAvancer(cmd);
+  else if (nom.equalsIgnoreCase("A")) cmdGauche(cmd);
+  else if (nom.equalsIgnoreCase("S")) cmdReculer(cmd);
+  else if (nom.equalsIgnoreCase("D")) cmdDroite(cmd);
+  else if (nom.equalsIgnoreCase("T")) cmdArreter(cmd);
+  else if (nom.equalsIgnoreCase("E")) cmdKlaxon(cmd);
+  else if (nom.equalsIgnoreCase("l") && n == 3) cmdLumiere(0, valeurs[0], valeurs[1], valeurs[2], cmd);   // anneau complet
+  else if (nom.equalsIgnoreCase("l") && n == 4) cmdLumiere(valeurs[0], valeurs[1], valeurs[2], valeurs[3], cmd);
+  else if (nom.equalsIgnoreCase("p") && n == 1) cmdVitesse(valeurs[0], cmd);
+  else if (nom.equalsIgnoreCase("C") || nom.equalsIgnoreCase("cal")) cmdCalibrer(cmd);
+  else if (nom.equalsIgnoreCase("GO") || nom.equalsIgnoreCase("ligne")) cmdGo(cmd);
+  else if (nom.equalsIgnoreCase("STOP")) cmdStop(cmd);
+  else if (nom.equalsIgnoreCase("MAN")) cmdManuel(cmd);
+  else cmdInconnue(cmd);
+}
 
-    firstTime = true;
-    currentState2 = SUIVRE_LIGNE;
+void cmdAvancer(const String& cmd)  { repondre(cmd); }
+void cmdGauche(const String& cmd)   { repondre(cmd); }
+void cmdReculer(const String& cmd)  { repondre(cmd); }
+void cmdDroite(const String& cmd)   { repondre(cmd); }
+void cmdArreter(const String& cmd)  { repondre(cmd); }
+void cmdKlaxon(const String& cmd)   { repondre(cmd); }
 
-  } else {
-    Serial.println("cmd INCONNUE");
-    firstTime = true;
-    currentState2 = CMD_INVALIDE;
+// i = 0 : tout l'anneau, sinon la LED i (1 à 12)
+void cmdLumiere(int i, int r, int g, int b, const String& cmd) { repondre(cmd); }
+
+// x : vitesse de croisière (50 à 255)
+void cmdVitesse(int x, const String& cmd) { repondre(cmd); }
+
+
+void cmdCalibrer(const String& cmd) {
+  if (!robotAuRepos()) { refuser(cmd); return; }
+
+  repondre(cmd);
+  currentState = CALIBRATION;
+}
+
+void cmdGo(const String& cmd) {
+  if (!robotAuRepos()) { refuser(cmd); return; }
+
+  if (!isCalibrated) {
+    Serial.println("calibration requise (C)");
+    currentState = NON_CALIB;
+    return;
+  }
+
+  repondre(cmd);
+
+  capCentre = zAngle;             
+  resetPID();
+  chronoStart();                  
+  currentState = SUIVRE_LIGNE;    
+}
+
+void cmdStop(const String& cmd) {
+  arreterTout();
+  chronoStop();
+  eteindreLeds();
+  currentState = TERMINE;
+  repondre(cmd);
+}
+
+void cmdManuel(const String& cmd) {
+  arreterTout();
+  currentState = MANUEL;
+  repondre(cmd);
+}
+
+void cmdInconnue(const String& cmd) {
+  Serial.println("cmd INCONNUE");
+  if (robotAuRepos()) currentState = CMD_INVALIDE; 
+}
+
+void arreterTout() {
+  stopEncoders();
+  spinStarted = false;   // annule un pivot en cours, le prochain spin() repartira avec init = true
+}
+
+// -- chronomètre
+
+void chronoStart() {
+  chronoDebut = millis();
+  chronoFin = 0;
+  chronoActif = true;
+}
+
+void chronoStop() {
+  if (chronoActif) {
+    chronoFin = millis() - chronoDebut;
+    chronoActif = false;
   }
 }
 
-// -- capteurs
-
-void printSensorsValue(unsigned long currentTime){
-  static unsigned long lastTime = 0;
-  const int DELAY_PRINT = 100;
-
-  if(currentTime - lastTime >= DELAY_PRINT){
-    for (int i = 0; i < NB_IR; i++) {
-      sensorValues[i] = ss.analogRead(i);
-      Serial.print("IR"); Serial.print(i); Serial.print(":");
-      Serial.print(sensorValues[i]);
-      Serial.print("\t");
-    }
-    lastTime = currentTime;
-    Serial.println();
-  }
+unsigned long chronoMission() {
+  return chronoActif ? millis() - chronoDebut : chronoFin;
 }
+
+// ------------------------------------------- capteurs et suivi de ligne -------------------------------------
 
 bool ligneVisible(){
   int somme = 0;
@@ -176,8 +289,7 @@ void followLine(float adjustment){
   leftSpeed = constrain(leftSpeed, -255, 255);
   rightSpeed = constrain(rightSpeed, -255, 255);
 
-  encoder_1.setTarPWM(-rightSpeed);
-  encoder_2.setTarPWM(leftSpeed);
+  setMoteurs(leftSpeed, rightSpeed);
 }
 
 void calibrer(){
@@ -194,7 +306,10 @@ void calibrer(){
 }
 
 float capteurLectureNormalisee(int index){
-  return ((capteurs[index].valeurLue - capteurs[index].valeurMin) * 1.0) / (capteurs[index].valeurMax - capteurs[index].valeurMin) * 1000.0;
+  float range = capteurs[index].valeurMax - capteurs[index].valeurMin;
+  if (range < 1) return 1000;   // capteur non calibré 
+
+  return (capteurs[index].valeurLue - capteurs[index].valeurMin) / range * 1000.0;
 }
 
 float calculerPositionLigne(){
@@ -208,13 +323,12 @@ float calculerPositionLigne(){
   }
 
   if (denominateur < 100) return 0;   // ligne perdue
-  return numerateur / (float)denominateur * 1000;   // environ ±2000
+  return numerateur / (float)denominateur * 1000; 
 }
 
-void resetPID(){integral = 0.0; lastError = 0.0;}  // on réinitialise l'intégrale et l'erreur précédente
+void resetPID(){integral = 0.0; lastError = 0.0;}  
 
 float computePID(float position, float consigne = 0.0f) {
-    // Ajuster les coefficients selon vos besoins
     static float kp = 0.05; // Coefficient proportionnel
     static float ki = 0.0;  // Coefficient intégral
     static float kd = 1;    // Coefficient dérivé
@@ -225,7 +339,7 @@ float computePID(float position, float consigne = 0.0f) {
 
     integral += error;
 
-    // Limiter l'intégrale pour éviter l'emballement intégral
+    // Limiter l'intégrale pour éviter l'emballement 
     const float integralLimit = 500;
     integral = constrain(integral, -integralLimit, integralLimit);
 
@@ -240,89 +354,72 @@ float computePID(float position, float consigne = 0.0f) {
 void normaliserValeurs(){
   for(int i = 0; i < 5; i++){
     capteurs[i].valeurNormalisee = capteurLectureNormalisee(i);
+    capteurs[i].onLine = (capteurs[i].valeurNormalisee <= 600) ? true : false; 
   }
 }
 
-// -- états
-
-void bootTask(unsigned long currentTime) {
-  static unsigned long exitTime = 0;
-  static bool firstTime = true;
-  const unsigned long WAIT = 3000;
-  bool transition = false;
-
-  if (firstTime) {
-    firstTime = false;
-    exitTime = currentTime + WAIT;
-
-    Serial.println("BOOT: attente 3 s");
-  }
-
-  transition = (currentTime >= exitTime);
-  if (transition) {
-    firstTime = true;
-    currentState2 = ATTENTE;
-  }
+int lireCapteur(int i){
+  capteurs[i].valeurLue = ss.analogRead(i);
+  return constrain((int)capteurLectureNormalisee(i), 0, 1000);
 }
+
+// ------------------------------------------- états -------------------------------------
 
 void calibrationTask(){
 
-  gyro.update();
-
-  while(!spin(ANGLE_CALIBRATION, millis())){
-    gyro.update();
-    encodersTask();
-    calibrer();
+  for (int i = 0; i < NB_IR; i++) {
+    capteurs[i].valeurMin = 1023;
+    capteurs[i].valeurMax = 0;
   }
 
-  isCalibrated = true;   // les capteurs sont calibrés
-  currentState2 = ATTENTE;
+  while(!spin(ANGLE_CALIBRATION, millis())){
+    gyroTask(millis());
+    encodersTask();
+    calibrer();
+    telemetrieTask(millis());
+  }
+
+  isCalibrated = true; 
+  currentState = ATTENTE;
 }
 
 void demiTourTask(unsigned long currentTime){  // lorsqu'on perd la ligne
-  // angleDemiTour a été calculé au moment où la ligne a disparu (voir followLineTask)
   if(spin(angleDemiTour, currentTime)){
-    capCentre = gyro.getAngleZ();   // nouveau cap de référence dans le nouveau sens de marche
+    capCentre = zAngle;
     resetPID();
-    currentState2 = SUIVRE_LIGNE;
+    currentState = SUIVRE_LIGNE;
   }
 }
 
 void followLineTask(unsigned long currentTime){
 
-  if(isCalibrated){
-    for (int i = 0; i < NB_IR; i++) {
-      capteurs[i].valeurLue = ss.analogRead(i);
-    }
-
-    normaliserValeurs();
-
-    if (!ligneVisible()) {
-      stopEncoders();
-      resetPID();
-
-      // angle à parcourir : 180° moins ce dont le robot s'est déjà écarté depuis le dernier cap centré
-      double dejaTourne = normalizeAngle(gyro.getAngleZ() - capCentre);
-      angleDemiTour = 180.0 - dejaTourne;
-
-      currentState2 = DEMI_TOUR;
-      return;
-    }
-    else {
-      float position = calculerPositionLigne();
-
-      if (fabs(position) < 300) {
-        capCentre = gyro.getAngleZ();   // robot bien centré : on retient son cap
-      }
-
-      float adjustment = computePID(position, 0.0f);
-      followLine(adjustment);
-    }
-
+  if (!isCalibrated) {
+    currentState = NON_CALIB;
+    return;
   }
-  else{
-    currentState2 = NON_CALIB;
+
+  for (int i = 0; i < NB_IR; i++) {
+    capteurs[i].valeurLue = ss.analogRead(i);
   }
+
+  normaliserValeurs();
+
+  int nbOnline = 0;
+  for(int i = 0; i < NB_IR; i++) nbOnline += capteurs[i].onLine;
+
+  if(nbOnline == 3 || nbOnline == 4 || nbOnline == 5){
+    stopEncoders();
+    entrerVerification();   // remet phaseVerif à 0 et passe à l'état VERIFICATION
+    return;               
+  } 
+  float position = calculerPositionLigne();
+
+  if (fabs(position) < 300) {
+    capCentre = zAngle;   // robot bien centré, on retient son cap
+  }
+
+  float adjustment = computePID(position, 0.0f);
+  followLine(adjustment);
 }
 
 void InvalidCommandTask(unsigned long currentTime){
@@ -359,7 +456,7 @@ void InvalidCommandTask(unsigned long currentTime){
     led.setColor(0, 0, 0);
     led.show();
     first = true;
-    currentState2 = ATTENTE;
+    currentState = ATTENTE;
   }
 
 }
@@ -398,7 +495,7 @@ void notCalibratedTask(unsigned long currentTime){
     led.setColor(0, 0, 0);
     led.show();
     first = true;
-    currentState2 = ATTENTE;
+    currentState = ATTENTE;
   }
 }
 
@@ -411,34 +508,101 @@ void eteindreLeds(){
   led.show();
 }
 
-void gestStateLineDetector(unsigned long currentTime) {
+void gestState(unsigned long currentTime) {
 
-  // "stop" est accepté dans tous les états sauf ATTENTE et BOOT
-  if (messageRecu && serialMessage == "stop" && currentState2 != ATTENTE && currentState2 != BOOT) {
-    messageRecu = false;
-    stopEncoders();
-    eteindreLeds();
-
-    spinStarted = false;        // annule un pivot en cours, pour que le prochain reparte proprement
-    currentState2 = ATTENTE;    // retourne à l'état d'attente
-    Serial.print("cmd recu:");
-    Serial.println(serialMessage);
-    return;
-  }
-
-  switch (currentState2) {
-    case BOOT: bootTask(currentTime); break;
-    case ATTENTE: waitCommandTask(); break;
-    case CALIB: calibrationTask(); break;
+  switch (currentState) {
+    case ATTENTE: break;
+    case CALIBRATION: calibrationTask(); break;
+    case DEMARRAGE: break;
+    case RECHERCHE_LIGNE: break;
     case SUIVRE_LIGNE: followLineTask(currentTime); break;
+    case VIRAGE: break;
+    case APPROCHE_COLIS: break;
+    case DEMI_TOUR: demiTourTask(currentTime); break;
+    case ATTENTIF: break;
+    case VERIFICATION: verificationTask(currentTime); break;
+    case STATIONNEMENT: break;
+    case MANUEL: break;
+    case TERMINE: break;
     case CMD_INVALIDE: InvalidCommandTask(currentTime); break;
     case NON_CALIB: notCalibratedTask(currentTime); break;
-    case DEMI_TOUR: demiTourTask(currentTime); break;
-    default: currentState2 = ATTENTE; break;
+    default: currentState = ATTENTE; break;
   }
 }
 
-// -- encodeurs
+int phaseVerif = 0;          // 0 : pivot 1er côté, 1 : mesure, 2 : pivot 180°, 3 : mesure
+const int DIST_LIBRE_CM = 30;
+
+const float CIRC_ROUE_CM = 20.26;  
+const float DIST_AXE_CM = 6.0;     
+float odoBaseL = 0, odoBaseR = 0;
+
+float distanceParcourueCm() {
+  float posMoy = (fabs(encoder_1.getCurPos() - odoBaseL) + fabs(encoder_2.getCurPos() - odoBaseR)) / 2.0;
+  return posMoy / 360.0 * CIRC_ROUE_CM;
+}
+
+void entrerVerification() {
+  phaseVerif = -1;      
+  odoBaseL = encoder_1.getCurPos();
+  odoBaseR = encoder_2.getCurPos();
+  currentState = VERIFICATION;
+}
+
+
+void verificationTask(unsigned long currentTime) {
+  static unsigned long dernierEchantillon = 0;
+  static int nbEchantillons = 0, nbBloques = 0;
+
+  if (phaseVerif == -1) {
+    double erreur = zAngle - capCentre; 
+    double sortie = 6.0 * erreur;
+    setMoteurs(moveSpeed - sortie, moveSpeed + sortie);
+
+    if (distanceParcourueCm() >= DIST_AXE_CM) {
+      stopEncoders();
+      phaseVerif = 0;
+    }
+    return;
+  }
+
+  switch (phaseVerif) {
+    case 0:  
+    case 2:   
+      if (spin(phaseVerif == 0 ? -angleDroit : 2 * angleDroit, currentTime)) {
+        nbEchantillons = 0;
+        nbBloques = 0;
+        dernierEchantillon = currentTime;
+        phaseVerif++;
+      }
+      break;
+
+    case 1:   
+    case 3: {
+      
+      if (currentTime - dernierEchantillon < (nbEchantillons == 0 ? PIVOT_SETTLE_MS : 60)) break;
+      dernierEchantillon = currentTime;
+
+      float d = ultraSensor.distanceCm();
+      if (d >= 2.0 && d < DIST_LIBRE_CM) nbBloques++;   
+      nbEchantillons++;
+      if (nbEchantillons < 3) break;
+
+      if (nbBloques < 2) {                  
+        capCentre = zAngle;
+        resetPID();
+        currentState = SUIVRE_LIGNE;
+      } else if (phaseVerif == 1) {         
+        phaseVerif = 2;
+      } else {                           
+        currentState = STATIONNEMENT;
+      }
+      break;
+    }
+  }
+}
+
+// ------------------------------------------- encodeurs et moteurs -------------------------------------
 
 void isr_process_encoder1(void)
 {
@@ -480,74 +644,168 @@ void encodersTask() {
   encoder_2.loop();
 }
 
+
+void setMoteurs(int gauche, int droite) {
+  pwmGauche = gauche;
+  pwmDroit = droite;
+  encoder_2.setTarPWM(gauche); 
+  encoder_1.setTarPWM(-droite);   
+}
+
 void stopEncoders() {
-  encoder_1.setTarPWM(0);
-  encoder_2.setTarPWM(0);
+  setMoteurs(0, 0);
+  encoder_1.setMotorPwm(0);
+  encoder_2.setMotorPwm(0);
 }
 
-// -- gyro : angle et pivot
+// ------------------------------------------- gyro  -------------------------------------
 
-double normalizeAngle(double a) {
-  while (a > 180.0) a -= 360.0;
-  while (a <= -180.0) a += 360.0;
-  return a;
+void gyroTask(unsigned long ct) {
+  static double previousZ = 0.0;
+  static bool firstTime = true;
+
+  gyro.update();
+  double z = gyro.getAngleZ();
+
+  if (firstTime) {
+    firstTime = false;
+    previousZ = z;
+    return;
+  }
+
+  // J'accumule la variation pour pouvoir pivoter de plus de 180 degrés
+  double delta = z - previousZ;
+
+  if (delta > 180) delta -= 360;
+  else if (delta < -180) delta += 360;
+
+  zAngle += delta;
+  previousZ = z;
 }
 
-// Pivot de angleDeg degrés (rotation cumulée, donc 360 fonctionne)
-bool spin(double angleDeg, unsigned long currentTime) {
-  static bool settling = false;
-  static double lastAngle = 0;
-  static double currentRotation = 0;
-  static unsigned long settleEnd = 0;
+// Garde la vitesse entre MIN_PWM et maxSpeed en conservant le signe
+int limitSpeed(float value, int maxSpeed) {
+  value = constrain(value, -maxSpeed, maxSpeed);
 
-  if (!spinStarted) {
-    spinStarted = true;
-    settling = false;
-    lastAngle = gyro.getAngleZ();
-    currentRotation = 0;
+  if (fabs(value) < MIN_PWM) {
+    value = value < 0 ? -MIN_PWM : MIN_PWM;
   }
 
-  // Calcul de la rotation effectuée
-  double currentAngle = gyro.getAngleZ();
-  double delta = normalizeAngle(currentAngle - lastAngle);
+  return (int)value;
+}
 
-  currentRotation += delta;
-  lastAngle = currentAngle;
+bool pivotTask(unsigned long ct, float angleDeg, int speed, bool init) {
+  static unsigned long previousTime = 0;
+  const unsigned long rate = 20;
 
-  // Calcul de l'erreur
-  double reste = angleDeg - currentRotation;
+  static double zAngleGoal = 0.0;
+  static double previousError = 0.0;
 
-  // Vérification après l'arrêt
-  if (settling) {
-    if (currentTime < settleEnd) return false;
+  const double kp = 3.0;
+  const double kd = 4.0;
 
-    if (fabs(reste) <= PIVOT_TOLERANCE) {
-      spinStarted = false;
-      return true;
-    }
+  if (init) {
+    previousTime = ct;
+    zAngleGoal = zAngle + angleDeg;
+    previousError = angleDeg;
 
-    settling = false;
-  }
-
-  // Arrêt lorsque le robot est proche de la cible
-  if (fabs(reste) <= PIVOT_TOLERANCE) {
-    stopEncoders();
-    settling = true;
-    settleEnd = currentTime + PIVOT_SETTLE_MS;
     return false;
   }
 
-  // Le signe de reste détermine le sens de correction
-  short dir = (reste > 0) ? 1 : -1;
+  if (ct - previousTime < rate) return false;
 
-  short vit = SPEED_PIVOT;
+  previousTime = ct;
 
-  if (fabs(reste) < 30) vit = SPEED_PIVOT / 2;
-  if (fabs(reste) < 10) vit = SPEED_PIVOT_FINAL;
+  double error = zAngleGoal - zAngle;
 
-  encoder_1.setTarPWM(dir * vit);
-  encoder_2.setTarPWM(dir * vit);
+  if (fabs(error) <= ANGLE_TOLERANCE_DEG) {
+    stopEncoders();
+    return true;
+  }
+
+  double output = kp * error + kd * (error - previousError);
+  previousError = error;
+
+  int pivotSpeed = limitSpeed(output, speed);
+
+  setMoteurs(pivotSpeed, -pivotSpeed);
 
   return false;
 }
 
+
+bool spin(double angleDeg, unsigned long currentTime) {
+  if (!spinStarted) {
+    spinStarted = true;
+    pivotTask(currentTime, angleDeg, SPEED_PIVOT, true);
+    return false;
+  }
+
+  if (pivotTask(currentTime, angleDeg, SPEED_PIVOT, false)) {
+    spinStarted = false;
+    return true;
+  }
+
+  return false;
+}
+
+// ------------------------------------------- télémétrie -------------------------------------
+
+void checkpoint(int n) { cpEnAttente = n; }   // à appeler quand un checkpoint est complété (A = 1, B = 2, ...)
+
+int etatTelemetrie() {
+  if (currentState == CMD_INVALIDE || currentState == NON_CALIB) return ATTENTE;
+  return (int)currentState;
+}
+
+void telemetrieTask(unsigned long ct) {
+  if (!TELEMETRIE_ACTIVE) return;
+
+  static unsigned long lastTime = 0;
+  const unsigned long RATE = 1000;
+
+  bool periodique = (ct - lastTime >= RATE);
+  bool changementEtat = (etatTelemetrie() != dernierEtatEnvoye);
+  bool checkpointAEnvoyer = (cpEnAttente >= 0);
+
+  if (!periodique && !changementEtat && !checkpointAEnvoyer) return;
+
+  StaticJsonDocument<256> doc;
+  doc["ts"] = ct;
+  doc["chrono"] = chronoMission();
+
+  if (periodique) {
+    lastTime = ct;
+    doc["gz"] = round(gyro.getAngleZ() * 100) / 100.0; 
+    JsonObject pwm = doc.createNestedObject("pwm");
+    pwm["l"] = pwmGauche;
+    pwm["r"] = pwmDroit;
+    JsonArray capt = doc.createNestedArray("capt");
+    for (int i = 0; i < NB_IR; i++) capt.add(lireCapteur(i));
+  }
+  if (changementEtat) {
+    doc["etat"] = etatTelemetrie();
+    dernierEtatEnvoye = etatTelemetrie();
+  }
+  if (checkpointAEnvoyer) {
+    doc["cp"] = cpEnAttente;
+    cpEnAttente = -1;
+  }
+
+  serializeJson(doc, Serial);
+  Serial.println();
+}
+
+// ------------------------------------------- ultrason  -------------------------------------
+
+void readDistanceTask(unsigned long currentTime) {
+  static unsigned long previousTime = 0;
+  const unsigned long RATE_READ = 300;
+
+  if (currentTime - previousTime >= RATE_READ) {
+    previousTime = currentTime;
+
+    float d = ultraSensor.distanceCm();
+    if (d >= 2.0) ultrasonicDistance = d;   // J'ignore les lectures invalides
+  }
+}
