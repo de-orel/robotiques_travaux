@@ -407,7 +407,7 @@ void followLineTask(unsigned long currentTime){
   int nbOnline = 0;
   for(int i = 0; i < NB_IR; i++) nbOnline += capteurs[i].onLine;
 
-  if(nbOnline == 3 || nbOnline == 4 || nbOnline == 5){
+  if(nbOnline >= 3){
     stopEncoders();
     entrerVerification();   // remet phaseVerif à 0 et passe à l'état VERIFICATION
     return;               
@@ -514,9 +514,9 @@ void gestState(unsigned long currentTime) {
     case ATTENTE: break;
     case CALIBRATION: calibrationTask(); break;
     case DEMARRAGE: break;
-    case RECHERCHE_LIGNE: break;
+    case RECHERCHE_LIGNE: rechercherLigneTask(); break;
     case SUIVRE_LIGNE: followLineTask(currentTime); break;
-    case VIRAGE: break;
+    case VIRAGE: virageTask(currentTime); break;
     case APPROCHE_COLIS: break;
     case DEMI_TOUR: demiTourTask(currentTime); break;
     case ATTENTIF: break;
@@ -536,6 +536,30 @@ const int DIST_LIBRE_CM = 30;
 const float CIRC_ROUE_CM = 20.26;  
 const float DIST_AXE_CM = 6.0;     
 float odoBaseL = 0, odoBaseR = 0;
+
+void rechercherLigneTask(){
+  for (int i = 0; i < NB_IR; i++) {
+    capteurs[i].valeurLue = ss.analogRead(i);
+  }
+
+  normaliserValeurs();
+  
+  int nbOnLine = 0
+  for(int i = 0; i < NB_IR; i++) nbOnLine += capteur[i].onLine;
+
+  if(onLine >= 3){
+    stopMotors();
+    currentState = VIRAGE;
+  }
+}
+
+void virageTask(unsigned long currentTime){
+  if(spin(-angleDroit, currentTime)){
+    capCentre = zAngle;
+    resetPID();
+    currentState = SUIVRE_LIGNE;
+  }
+}
 
 float distanceParcourueCm() {
   float posMoy = (fabs(encoder_1.getCurPos() - odoBaseL) + fabs(encoder_2.getCurPos() - odoBaseR)) / 2.0;
